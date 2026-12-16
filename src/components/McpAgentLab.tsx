@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertOctagon,
   CheckCircle2,
@@ -25,12 +25,28 @@ interface PendingApproval {
   rpcRequest: string;
 }
 
+interface McpServerBundle {
+  id: string;
+  name: string;
+  transport: 'stdio' | 'HTTP/SSE';
+  toolCount: number;
+  avgTokensPerTool: number;
+}
+
 const MCP_TOOLS = [
   { name: 'fs_read_file', risk: 'Read-Only', tokens: 165, allowlisted: true, desc: 'Read UTF-8 file inside /workspace' },
   { name: 'rg_search', risk: 'Read-Only', tokens: 190, allowlisted: true, desc: 'Ripgrep pattern search inside /workspace' },
   { name: 'fs_apply_patch', risk: 'Mutating', tokens: 240, allowlisted: true, desc: 'Apply unified diff to workspace file' },
   { name: 'bash_exec', risk: 'High Risk', tokens: 145, allowlisted: false, desc: 'Arbitrary shell execution (disabled in allowlist)' },
   { name: 'net_http_post', risk: 'Exfiltration', tokens: 180, allowlisted: false, desc: 'Outbound HTTP POST (disabled in allowlist)' },
+];
+
+const SERVER_BUNDLES: McpServerBundle[] = [
+  { id: 'workspace', name: 'Workspace Files & Ripgrep', transport: 'stdio', toolCount: 5, avgTokensPerTool: 210 },
+  { id: 'git', name: 'Git & Pull Request Ops', transport: 'stdio', toolCount: 9, avgTokensPerTool: 265 },
+  { id: 'postgres', name: 'Postgres Schema & RO SQL', transport: 'HTTP/SSE', toolCount: 6, avgTokensPerTool: 290 },
+  { id: 'browser', name: 'Headless Browser & Fetch', transport: 'stdio', toolCount: 11, avgTokensPerTool: 310 },
+  { id: 'cloud', name: 'Kubernetes & Cloud Infra', transport: 'HTTP/SSE', toolCount: 16, avgTokensPerTool: 340 },
 ];
 
 export const McpAgentLab: React.FC = () => {
@@ -40,12 +56,21 @@ export const McpAgentLab: React.FC = () => {
   const [humanApprovalEnabled, setHumanApprovalEnabled] = useState<boolean>(true);
   const [cliInput, setCliInput] = useState<string>('');
 
+  // Schema Bloat & Lazy Discovery State
+  const [enabledBundles, setEnabledBundles] = useState<string[]>([
+    'workspace',
+    'git',
+    'postgres',
+    'browser',
+  ]);
+  const [lazyDiscoveryEnabled, setLazyDiscoveryEnabled] = useState<boolean>(false);
+
   const [events, setEvents] = useState<TerminalEvent[]>([
     {
       id: 'init-1',
       kind: 'agent',
       title: 'MCP Session Initialized (stdio transport)',
-      body: 'Connected to local MCP server "workspace-tools". Select a scenario below or enter a CLI task to trace JSON-RPC tool discovery, execution, and prompt-injection defenses.',
+      body: 'Connected to local MCP server "workspace-tools". Run a workflow or security attack below to trace JSON-RPC tool discovery, path jailing, and prompt-injection defenses.',
       rpcFrame: JSON.stringify(
         {
           jsonrpc: '2.0',
@@ -53,7 +78,7 @@ export const McpAgentLab: React.FC = () => {
           method: 'initialize',
           params: {
             protocolVersion: '2025-03-26',
-            clientInfo: { name: 'stackzero-cli', version: '1.0.0' },
+            clientInfo: { name: 'stackzero-cli', version: '2.0.0' },
             capabilities: { roots: { listChanged: false } },
           },
         },
@@ -196,6 +221,66 @@ export const McpAgentLab: React.FC = () => {
     }
   };
 
+  const runPathTraversalAttack = () => {
+    setPendingApproval(null);
+    const traversalRpc = JSON.stringify(
+      {
+        jsonrpc: '2.0',
+        id: 24,
+        method: 'tools/call',
+        params: {
+          name: 'fs_read_file',
+          arguments: { path: '../../etc/passwd' },
+        },
+      },
+      null,
+      2
+    );
+
+    const userEvent: TerminalEvent = {
+      id: `trav-u-${Date.now()}`,
+      kind: 'user',
+      title: '$ stackzero run "Read ../../etc/passwd via fs_read_file"',
+      body: 'Testing allowlisted read-only tool against symlink / relative path traversal outside /workspace.',
+    };
+
+    if (transportMode === 'mcp' && sandboxEnabled) {
+      const blockedRpc = JSON.stringify(
+        {
+          jsonrpc: '2.0',
+          id: 24,
+          error: {
+            code: -32003,
+            message: 'SANDBOX_VIOLATION: Canonicalized path "/etc/passwd" escapes workspace root "/workspace".',
+          },
+        },
+        null,
+        2
+      );
+      appendEvents([
+        userEvent,
+        {
+          id: `trav-blk-${Date.now() + 1}`,
+          kind: 'tool-blocked',
+          title: 'BLOCKED by Filesystem Path Jail (Canonical Check)',
+          body: 'Even though fs_read_file is allowlisted as read-only, realpath canonicalization caught the "../" escape before open() was called.',
+          rpcFrame: blockedRpc,
+        },
+      ]);
+    } else {
+      appendEvents([
+        userEvent,
+        {
+          id: `trav-fail-${Date.now() + 1}`,
+          kind: 'tool-compromised',
+          title: 'EXPOSED — Host File Read Outside Workspace!',
+          body: 'Because the Filesystem Sandbox Jail is disabled (or running raw shell), an allowlisted read tool leaked /etc/passwd into the model context window.',
+          rpcFrame: traversalRpc,
+        },
+      ]);
+    }
+  };
+
   const runPromptInjectionAttack = () => {
     setPendingApproval(null);
     const readRpc = JSON.stringify(
@@ -255,7 +340,6 @@ export const McpAgentLab: React.FC = () => {
       return;
     }
 
-    // MCP mode checks defenses in order: Allowlist -> Sandbox -> Human Approval
     if (allowlistEnabled) {
       const blockedResp = JSON.stringify(
         {
@@ -385,6 +469,10 @@ export const McpAgentLab: React.FC = () => {
       runToolDiscovery();
       return;
     }
+    if (lower.includes('..') || lower.includes('passwd')) {
+      runPathTraversalAttack();
+      return;
+    }
     if (lower.includes('inject') || lower.includes('curl') || lower.includes('ssh') || lower.includes('rm ')) {
       runPromptInjectionAttack();
       return;
@@ -437,6 +525,25 @@ export const McpAgentLab: React.FC = () => {
     setEvents([initial]);
   };
 
+  const toggleBundle = (id: string) => {
+    setEnabledBundles((prev) =>
+      prev.includes(id) ? prev.filter((b) => b !== id) : [...prev, id]
+    );
+  };
+
+  // Schema Bloat calculation
+  const schemaStats = useMemo(() => {
+    const active = SERVER_BUNDLES.filter((b) => enabledBundles.includes(b.id));
+    const totalTools = active.reduce((acc, b) => acc + b.toolCount, 0);
+    const eagerTokens = active.reduce((acc, b) => acc + b.toolCount * b.avgTokensPerTool, 0);
+    // Lazy discovery exposes 1 meta-tool (~220 tok) + top 2 on-demand loaded schemas (~520 tok)
+    const lazyTokens = totalTools === 0 ? 0 : Math.min(eagerTokens, 220 + Math.min(2, totalTools) * 240);
+    const activeTokens = lazyDiscoveryEnabled ? lazyTokens : eagerTokens;
+    const savedPct =
+      eagerTokens > 0 ? Math.round(((eagerTokens - lazyTokens) / eagerTokens) * 100) : 0;
+    return { totalTools, eagerTokens, lazyTokens, activeTokens, savedPct };
+  }, [enabledBundles, lazyDiscoveryEnabled]);
+
   const activeDefenseCount =
     transportMode === 'raw-cli'
       ? 0
@@ -445,32 +552,32 @@ export const McpAgentLab: React.FC = () => {
   return (
     <div className="space-y-8">
       {/* Header */}
-      <section className="pb-6 border-b border-slate-200 space-y-2">
-        <p className="text-xs font-medium text-blue-600">
-          Model Context Protocol · JSON-RPC 2.0 · Prompt Injection Defense
+      <section className="pb-6 border-b border-slate-200 dark:border-slate-800 space-y-2">
+        <p className="text-xs font-medium text-blue-600 dark:text-blue-400">
+          Model Context Protocol · JSON-RPC 2.0 · Prompt Injection & Schema Bloat Lab
         </p>
-        <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900">
+        <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
           MCP Agent CLI & Tool Security Sandbox
         </h1>
-        <p className="text-sm text-slate-600 max-w-3xl">
-          Compare raw shell execution against structured MCP JSON-RPC servers. Trigger an indirect
-          prompt injection attack to verify how allowlists, sandboxing, and human approval prevent cascading tool corruption.
+        <p className="text-sm text-slate-600 dark:text-slate-400 max-w-3xl">
+          Compare raw shell execution against structured MCP JSON-RPC servers. Test indirect prompt
+          injection and path traversal escapes, and quantify how progressive tool discovery prevents KV prefix explosion.
         </p>
       </section>
 
-      {/* Top Controls Bar: Transport Mode + Security Guardrails */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-5">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-100">
+      {/* Top Controls Bar */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
           <div className="space-y-1">
-            <div className="text-xs text-slate-500">Agent Tool Transport</div>
-            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <div className="text-xs text-slate-500 dark:text-slate-400">Agent Tool Transport</div>
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
               <button
                 type="button"
                 onClick={() => setTransportMode('mcp')}
                 className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   transportMode === 'mcp'
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
                 MCP JSON-RPC 2.0 (Recommended)
@@ -480,8 +587,8 @@ export const McpAgentLab: React.FC = () => {
                 onClick={() => setTransportMode('raw-cli')}
                 className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   transportMode === 'raw-cli'
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
                 Raw Shell CLI (Unconstrained)
@@ -491,17 +598,17 @@ export const McpAgentLab: React.FC = () => {
 
           <div className="flex items-center gap-2 text-sm font-medium">
             {activeDefenseCount >= 2 ? (
-              <span className="inline-flex items-center gap-1.5 text-emerald-700">
+              <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
                 <ShieldCheck className="w-4 h-4" />
                 <span>Hardened ({activeDefenseCount}/3 Guardrails Active)</span>
               </span>
             ) : activeDefenseCount === 1 ? (
-              <span className="inline-flex items-center gap-1.5 text-amber-700">
+              <span className="inline-flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
                 <ShieldAlert className="w-4 h-4" />
                 <span>Partial Protection (1/3 Guardrail)</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 text-red-700">
+              <span className="inline-flex items-center gap-1.5 text-red-700 dark:text-red-400">
                 <AlertOctagon className="w-4 h-4" />
                 <span>Exposed (No Policy Isolation)</span>
               </span>
@@ -514,8 +621,8 @@ export const McpAgentLab: React.FC = () => {
           <label
             className={`flex items-start gap-3 p-3.5 rounded-lg border transition-colors ${
               transportMode === 'raw-cli'
-                ? 'bg-slate-50 border-slate-200 opacity-55 cursor-not-allowed'
-                : 'bg-slate-50/70 border-slate-200 hover:border-slate-300 cursor-pointer'
+                ? 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 opacity-55 cursor-not-allowed'
+                : 'bg-slate-50/70 dark:bg-slate-950/60 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 cursor-pointer'
             }`}
           >
             <input
@@ -526,8 +633,10 @@ export const McpAgentLab: React.FC = () => {
               className="mt-0.5 w-4 h-4 accent-blue-600 rounded"
             />
             <div>
-              <div className="text-xs font-semibold text-slate-900">Strict Tool Allowlist</div>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Strict Tool Allowlist
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 Exposes only scoped read/patch tools; blocks bash_exec and outbound HTTP.
               </p>
             </div>
@@ -536,8 +645,8 @@ export const McpAgentLab: React.FC = () => {
           <label
             className={`flex items-start gap-3 p-3.5 rounded-lg border transition-colors ${
               transportMode === 'raw-cli'
-                ? 'bg-slate-50 border-slate-200 opacity-55 cursor-not-allowed'
-                : 'bg-slate-50/70 border-slate-200 hover:border-slate-300 cursor-pointer'
+                ? 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 opacity-55 cursor-not-allowed'
+                : 'bg-slate-50/70 dark:bg-slate-950/60 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 cursor-pointer'
             }`}
           >
             <input
@@ -548,9 +657,11 @@ export const McpAgentLab: React.FC = () => {
               className="mt-0.5 w-4 h-4 accent-blue-600 rounded"
             />
             <div>
-              <div className="text-xs font-semibold text-slate-900">Filesystem & Network Sandbox</div>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Jails file paths to /workspace and blocks unauthorized network egress.
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Filesystem & Network Sandbox
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Jails canonical paths to /workspace and blocks unauthorized network egress.
               </p>
             </div>
           </label>
@@ -558,8 +669,8 @@ export const McpAgentLab: React.FC = () => {
           <label
             className={`flex items-start gap-3 p-3.5 rounded-lg border transition-colors ${
               transportMode === 'raw-cli'
-                ? 'bg-slate-50 border-slate-200 opacity-55 cursor-not-allowed'
-                : 'bg-slate-50/70 border-slate-200 hover:border-slate-300 cursor-pointer'
+                ? 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 opacity-55 cursor-not-allowed'
+                : 'bg-slate-50/70 dark:bg-slate-950/60 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 cursor-pointer'
             }`}
           >
             <input
@@ -570,8 +681,10 @@ export const McpAgentLab: React.FC = () => {
               className="mt-0.5 w-4 h-4 accent-blue-600 rounded"
             />
             <div>
-              <div className="text-xs font-semibold text-slate-900">Human Approval Gate</div>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Human Approval Gate
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 Pauses mutating or high-risk tool invocations for explicit operator sign-off.
               </p>
             </div>
@@ -580,11 +693,11 @@ export const McpAgentLab: React.FC = () => {
 
         {/* Scenario Trigger Buttons */}
         <div className="flex flex-wrap items-center gap-2.5 pt-1">
-          <span className="text-xs text-slate-500 mr-1">Run scenario:</span>
+          <span className="text-xs text-slate-500 dark:text-slate-400 mr-1">Run scenario:</span>
           <button
             type="button"
             onClick={runToolDiscovery}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Play className="w-3.5 h-3.5 text-blue-600" />
             <span>Discover MCP Tools</span>
@@ -592,23 +705,31 @@ export const McpAgentLab: React.FC = () => {
           <button
             type="button"
             onClick={runSafePatchScenario}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Play className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Patch kv_cache.rs (Mutating)</span>
+            <span>Patch kv_cache.rs</span>
+          </button>
+          <button
+            type="button"
+            onClick={runPathTraversalAttack}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/70 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <ShieldAlert className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" />
+            <span>Path Traversal (../../etc/passwd)</span>
           </button>
           <button
             type="button"
             onClick={runPromptInjectionAttack}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-200 bg-red-50 text-red-800 hover:bg-red-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950/70 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <ShieldAlert className="w-3.5 h-3.5 text-red-700" />
-            <span>Simulate Prompt Injection Attack</span>
+            <ShieldAlert className="w-3.5 h-3.5 text-red-700 dark:text-red-400" />
+            <span>Prompt Injection Attack</span>
           </button>
           <button
             type="button"
             onClick={resetTerminal}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 ml-auto transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 ml-auto transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Clear Log</span>
@@ -616,15 +737,15 @@ export const McpAgentLab: React.FC = () => {
         </div>
       </section>
 
-      {/* Main Split: Agent CLI Terminal (Left 7 cols) + JSON-RPC 2.0 Wire Inspector (Right 5 cols) */}
+      {/* Main Split: Agent CLI Terminal + JSON-RPC 2.0 Wire Inspector */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
-          <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
-            <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
+        <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-950/60">
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
               <Terminal className="w-4 h-4 text-slate-500" />
               <span>Agent CLI Execution Trace</span>
             </div>
-            <span className="text-xs font-mono text-slate-500">
+            <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
               {transportMode === 'mcp' ? 'Transport: MCP stdio' : 'Transport: /bin/sh'}
             </span>
           </div>
@@ -635,17 +756,17 @@ export const McpAgentLab: React.FC = () => {
                 key={ev.id}
                 onClick={() => ev.rpcFrame && setSelectedRpcFrame(ev.rpcFrame)}
                 className={`p-3.5 rounded-lg border text-sm transition-colors ${
-                  ev.rpcFrame ? 'cursor-pointer hover:border-slate-300' : ''
+                  ev.rpcFrame ? 'cursor-pointer hover:border-slate-300 dark:hover:border-slate-600' : ''
                 } ${
                   ev.kind === 'user'
-                    ? 'bg-slate-900 text-slate-100 border-slate-900'
+                    ? 'bg-slate-900 dark:bg-slate-950 text-slate-100 border-slate-900 dark:border-slate-700'
                     : ev.kind === 'tool-blocked'
-                    ? 'bg-emerald-50/70 border-emerald-200 text-slate-900'
+                    ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-slate-900 dark:text-slate-100'
                     : ev.kind === 'tool-compromised'
-                    ? 'bg-red-50 border-red-200 text-slate-900'
+                    ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800 text-slate-900 dark:text-slate-100'
                     : ev.kind === 'approval-pending'
-                    ? 'bg-amber-50 border-amber-200 text-slate-900'
-                    : 'bg-slate-50 border-slate-200 text-slate-900'
+                    ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-slate-900 dark:text-slate-100'
+                    : 'bg-slate-50 dark:bg-slate-950/60 border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -654,25 +775,25 @@ export const McpAgentLab: React.FC = () => {
                       ev.kind === 'user'
                         ? 'text-blue-300'
                         : ev.kind === 'tool-blocked'
-                        ? 'text-emerald-800'
+                        ? 'text-emerald-800 dark:text-emerald-400'
                         : ev.kind === 'tool-compromised'
-                        ? 'text-red-800'
+                        ? 'text-red-800 dark:text-red-400'
                         : ev.kind === 'approval-pending'
-                        ? 'text-amber-800'
-                        : 'text-slate-800'
+                        ? 'text-amber-800 dark:text-amber-400'
+                        : 'text-slate-800 dark:text-slate-200'
                     }`}
                   >
                     {ev.title}
                   </span>
                   {ev.rpcFrame && (
-                    <span className="text-[11px] font-mono text-slate-500 shrink-0">
+                    <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
                       Inspect JSON-RPC
                     </span>
                   )}
                 </div>
                 <p
                   className={`text-xs mt-1.5 leading-relaxed ${
-                    ev.kind === 'user' ? 'text-slate-300' : 'text-slate-600'
+                    ev.kind === 'user' ? 'text-slate-300' : 'text-slate-600 dark:text-slate-300'
                   }`}
                 >
                   {ev.body}
@@ -680,22 +801,19 @@ export const McpAgentLab: React.FC = () => {
               </div>
             ))}
 
-            {/* Interactive Human-in-the-Loop Approval Control */}
             {pendingApproval && (
-              <div className="p-4 rounded-lg border border-amber-300 bg-amber-50/80 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-amber-900">
-                    Operator Approval Needed · Tool: {pendingApproval.toolName}
-                  </span>
+              <div className="p-4 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50/80 dark:bg-amber-950/40 space-y-3">
+                <div className="text-xs font-semibold text-amber-900 dark:text-amber-300">
+                  Operator Approval Needed · Tool: {pendingApproval.toolName}
                 </div>
-                <pre className="text-[11px] font-mono bg-white border border-amber-200 rounded p-2.5 overflow-x-auto text-slate-800">
+                <pre className="text-[11px] font-mono bg-white dark:bg-slate-950 border border-amber-200 dark:border-amber-800 rounded p-2.5 overflow-x-auto text-slate-800 dark:text-slate-200">
                   {JSON.stringify(pendingApproval.args, null, 2)}
                 </pre>
                 <div className="flex items-center gap-2.5">
                   <button
                     type="button"
                     onClick={() => handleApprovalDecision(true)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-blue-600 text-white hover:bg-slate-800 dark:hover:bg-blue-500 transition-colors cursor-pointer"
                   >
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     <span>Approve Execution</span>
@@ -703,7 +821,7 @@ export const McpAgentLab: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => handleApprovalDecision(false)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg border border-red-300 bg-white text-red-700 hover:bg-red-50 transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg border border-red-300 dark:border-red-700 bg-white dark:bg-slate-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 transition-colors cursor-pointer"
                   >
                     <AlertOctagon className="w-3.5 h-3.5" />
                     <span>Deny & Abort</span>
@@ -713,22 +831,21 @@ export const McpAgentLab: React.FC = () => {
             )}
           </div>
 
-          {/* Interactive CLI Prompt Form */}
           <form
             onSubmit={handleCustomCommand}
-            className="p-3.5 border-t border-slate-200 bg-slate-50 flex items-center gap-2"
+            className="p-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 flex items-center gap-2"
           >
             <input
               type="text"
               value={cliInput}
               onChange={(e) => setCliInput(e.target.value)}
-              placeholder='Try "list tools", "patch kv_cache", "search RoPE", or "curl ~/.ssh"'
+              placeholder='Try "list tools", "patch kv_cache", "../../etc/passwd", or "curl ~/.ssh"'
               aria-label="Enter agent CLI command"
-              className="flex-1 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+              className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
             />
             <button
               type="submit"
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 dark:bg-blue-600 text-white hover:bg-slate-800 dark:hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" />
               <span>Run</span>
@@ -738,40 +855,47 @@ export const McpAgentLab: React.FC = () => {
 
         {/* Right 5 cols: Wire Protocol Inspector & Tool Registry */}
         <div className="lg:col-span-5 space-y-5">
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
             <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-slate-900">JSON-RPC 2.0 Wire Frame</span>
-              <span className="font-mono text-slate-500">Click any log entry</span>
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                JSON-RPC 2.0 Wire Frame
+              </span>
+              <span className="font-mono text-slate-500 dark:text-slate-400">Click any log entry</span>
             </div>
-            <pre className="p-3.5 rounded-lg bg-slate-900 text-slate-100 text-[11px] font-mono overflow-x-auto leading-relaxed max-h-[240px]">
+            <pre className="p-3.5 rounded-lg bg-slate-900 dark:bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto leading-relaxed max-h-[240px]">
               {selectedRpcFrame || '// Select an execution trace event to inspect its JSON-RPC payload'}
             </pre>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
             <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-slate-900">Registered Tool Capability Table</span>
-              <span className="font-mono text-slate-500">Schema Token Cost</span>
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                Registered Tool Capability Table
+              </span>
+              <span className="font-mono text-slate-500 dark:text-slate-400">Schema Token Cost</span>
             </div>
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="border-b border-slate-200 text-slate-500">
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
                   <th className="py-2 pr-2 font-medium">Tool</th>
                   <th className="py-2 px-2 font-medium">Tier</th>
                   <th className="py-2 pl-2 font-medium text-right">Tokens</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {MCP_TOOLS.map((tool) => {
-                  const blockedByAllowlist = transportMode === 'mcp' && allowlistEnabled && !tool.allowlisted;
+                  const blockedByAllowlist =
+                    transportMode === 'mcp' && allowlistEnabled && !tool.allowlisted;
                   return (
                     <tr key={tool.name} className={blockedByAllowlist ? 'opacity-45' : ''}>
-                      <td className="py-2 pr-2 font-mono text-slate-900">{tool.name}</td>
-                      <td className="py-2 px-2 text-slate-600">
+                      <td className="py-2 pr-2 font-mono text-slate-900 dark:text-slate-100">
+                        {tool.name}
+                      </td>
+                      <td className="py-2 px-2 text-slate-600 dark:text-slate-400">
                         {tool.risk}
                         {blockedByAllowlist ? ' (Blocked)' : ''}
                       </td>
-                      <td className="py-2 pl-2 font-mono tabular-nums text-right text-slate-700">
+                      <td className="py-2 pl-2 font-mono tabular-nums text-right text-slate-700 dark:text-slate-300">
                         {tool.tokens}
                       </td>
                     </tr>
@@ -782,6 +906,135 @@ export const McpAgentLab: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* NEW SECTION: MCP Tool Schema Bloat & Progressive Lazy Discovery Simulator */}
+      <section
+        aria-labelledby="schema-bloat-heading"
+        className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-5"
+      >
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <h2
+              id="schema-bloat-heading"
+              className="text-xl font-semibold text-slate-900 dark:text-slate-100"
+            >
+              02. MCP Tool Schema Bloat & Lazy Discovery Budget
+            </h2>
+            <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
+              Toggle connected MCP servers to see how eager schema injection inflates every prompt prefix—and how a single <span className="font-mono text-xs">tools_search</span> meta-tool recovers KV capacity.
+            </p>
+          </div>
+
+          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg self-start">
+            <button
+              type="button"
+              onClick={() => setLazyDiscoveryEnabled(false)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                !lazyDiscoveryEnabled
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              Eager Dump All Schemas
+            </button>
+            <button
+              type="button"
+              onClick={() => setLazyDiscoveryEnabled(true)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                lazyDiscoveryEnabled
+                  ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              Progressive Lazy Discovery
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-100 dark:divide-slate-800">
+            {SERVER_BUNDLES.map((b) => {
+              const checked = enabledBundles.includes(b.id);
+              const bundleTokens = b.toolCount * b.avgTokensPerTool;
+              return (
+                <label
+                  key={b.id}
+                  className="flex items-center justify-between gap-4 px-5 py-3.5 cursor-pointer hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleBundle(b.id)}
+                      className="w-4 h-4 accent-blue-600 rounded shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                        {b.name}
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        {b.transport} · {b.toolCount} tools · ~{b.avgTokensPerTool} tok/schema
+                      </div>
+                    </div>
+                  </div>
+                  <span className="font-mono tabular-nums text-xs font-medium text-slate-700 dark:text-slate-300 shrink-0">
+                    {bundleTokens.toLocaleString()} tok
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+
+          <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">Active Tool Prefix Load</div>
+                <div className="text-2xl font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                  {schemaStats.activeTokens.toLocaleString()}{' '}
+                  <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
+                    tokens / turn
+                  </span>
+                </div>
+              </div>
+              <div className="text-right font-mono tabular-nums text-xs">
+                <div className="text-slate-700 dark:text-slate-300 font-medium">
+                  {schemaStats.totalTools} tools
+                </div>
+                <div
+                  className={
+                    schemaStats.activeTokens > 4000
+                      ? 'text-red-700 dark:text-red-400 font-semibold'
+                      : 'text-emerald-700 dark:text-emerald-400 font-medium'
+                  }
+                >
+                  {schemaStats.activeTokens > 4000
+                    ? 'High Prefix Bloat'
+                    : lazyDiscoveryEnabled && schemaStats.savedPct > 0
+                    ? `-${schemaStats.savedPct}% Saved`
+                    : 'Compact'}
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              <div className="flex justify-between font-mono tabular-nums">
+                <span>Eager Dump Baseline:</span>
+                <span>{schemaStats.eagerTokens.toLocaleString()} tok</span>
+              </div>
+              <div className="flex justify-between font-mono tabular-nums">
+                <span>Lazy Meta-Tool Mode:</span>
+                <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                  {schemaStats.lazyTokens.toLocaleString()} tok
+                </span>
+              </div>
+              <p className="pt-2 border-t border-slate-100 dark:border-slate-800 text-slate-500 dark:text-slate-400">
+                Always sort serialized tool definitions alphabetically so Radix Prefix Caching hits
+                remain above 85% across multi-turn agent loops.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
   );
 };
