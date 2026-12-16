@@ -1,0 +1,6 @@
+{
+  "name": "StackZero",
+  "description": "Interactive systems engineering workbench and simulator for building an LLM, universal model loader & inference server, and MCP AI agent CLI from scratch.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
